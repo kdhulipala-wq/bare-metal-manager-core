@@ -322,6 +322,19 @@ pub fn discovery_ibs() -> HardwareEnumerationResult<Vec<rpc_discovery::Infiniban
     Ok(ibs)
 }
 
+/// Whether a BlueField DPU is visible to this host as a network device.
+pub fn host_has_dpu() -> HardwareEnumerationResult<bool> {
+    let context = libudev::Context::new()?;
+    let mut enumerator = libudev::Enumerator::new(&context)?;
+    enumerator.match_subsystem("net")?;
+    for device in enumerator.scan_devices()? {
+        if PciDevicePropertiesExt::try_from(&device).is_ok_and(|properties| properties.is_dpu()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 // `lscpu` fields in exact case-sensitive form
 // if present, these fields can be assumed to have these standard names
 const LSCPU_VENDOR: &str = "Vendor ID";

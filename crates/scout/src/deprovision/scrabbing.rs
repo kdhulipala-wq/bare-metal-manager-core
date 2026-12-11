@@ -19,7 +19,7 @@ use std::process::Stdio;
 use std::str::FromStr;
 
 use ::rpc::forge as rpc;
-use carbide_host_support::hardware_enumeration::discovery_ibs;
+use carbide_host_support::hardware_enumeration::{discovery_ibs, host_has_dpu};
 use carbide_instrument::Instrumentation;
 use carbide_uuid::machine::MachineId;
 use libmlx::firmware::operation::SupervisorConfig;
@@ -953,14 +953,21 @@ async fn all_hdd_cleanup(instrumentation: &Instrumentation) -> Result<(), Carbid
 //     Ok(())
 // }
 
-// Reset non-DPU IB devices to IB mode, then keep their links visible to UFM
-// regardless of host driver state. Enumeration and every command share the
+// Reset non-DPU IB devices to IB mode, keep their links visible to UFM
+// regardless of host driver state, and disable their UEFI option ROM. Enumeration and every command share the
 // supervisor's host claim so firmware work cannot start between these steps.
 async fn reset_ib_devices() -> Result<(), CarbideClientError> {
     let config = SupervisorConfig::from_env()
         .map_err(|error| CarbideClientError::GenericError(error.to_string()))?;
+    // A host with no DPU may boot from a ConnectX card, so leave its option ROM alone.
+    // If DPU presence cannot be determined, take the same conservative path.
+    let disable_option_rom = host_has_dpu().unwrap_or_else(|error| {
+        tracing::warn!(%error, "failed to detect a DPU; leaving the IB option ROM enabled");
+        false
+    });
     reset_ib_devices_with(
         &config,
+        disable_option_rom,
         || {
             discovery_ibs()
                 .map_err(|error| {
@@ -982,6 +989,13 @@ async fn reset_ib_devices() -> Result<(), CarbideClientError> {
     .await
 }
 
+/// Disable the ConnectX UEFI option ROM so the host firmware cannot offer these
+/// non-DPU cards as boot targets, which lengthens boot. Hosts only ever boot from the DPU.
+#[cfg(target_arch = "aarch64")]
+const EXP_ROM_UEFI_DISABLE: &str = "EXP_ROM_UEFI_ARM_ENABLE=0";
+#[cfg(not(target_arch = "aarch64"))]
+const EXP_ROM_UEFI_DISABLE: &str = "EXP_ROM_UEFI_x86_ENABLE=0";
+
 /// Recognize an explicit, settled rejection of P1 so cards without the setting can finish cleanup.
 fn p1_is_unsupported(error: &MlxRunnerError) -> bool {
     const UNSUPPORTED_PARAMETER: &str = "doesn't support KEEP_IB_LINK_UP_P1 parameter";
@@ -998,6 +1012,7 @@ fn p1_is_unsupported(error: &MlxRunnerError) -> bool {
 /// boundaries let tests prove refusal before enumeration and command settlement.
 async fn reset_ib_devices_with(
     config: &SupervisorConfig,
+    disable_option_rom: bool,
     discover: impl FnOnce() -> Result<Vec<String>, CarbideClientError>,
     mut run_mlxconfig: impl AsyncFnMut(&str, &[&str]) -> Result<(), MlxRunnerError>,
 ) -> Result<(), CarbideClientError> {
@@ -1052,6 +1067,31 @@ async fn reset_ib_devices_with(
                         device = %slot,
                         %error,
                         "KEEP_IB_LINK_UP_P2 not available on IB device (single-port)",
+                    );
+                }
+            }
+
+            if !disable_option_rom {
+                continue;
+            }
+            // Applied after `reset`, which restores the option ROM default.
+            match run_mlxconfig(slot, &["set", EXP_ROM_UEFI_DISABLE]).await {
+                Ok(()) => {
+                    tracing::info!(device = %slot, "Set {EXP_ROM_UEFI_DISABLE} on IB device successfully");
+                }
+                Err(error) => {
+                    access.observe_error(&error);
+                    // Boot-time optimization only: a settled failure must not block
+                    // discovery, but a lost wait result keeps the claim held.
+                    if matches!(error, MlxRunnerError::ProcessUnsettled { .. }) {
+                        return Err(CarbideClientError::GenericError(format!(
+                            "could not confirm {EXP_ROM_UEFI_DISABLE} completed on IB device {slot}: {error}"
+                        )));
+                    }
+                    tracing::warn!(
+                        device = %slot,
+                        %error,
+                        "failed to disable the UEFI option ROM on IB device",
                     );
                 }
             }
@@ -1304,7 +1344,7 @@ mod tests {
     }
 
     /// A firmware owner blocks discovery itself. Releasing that owner lets
-    /// the same reset path run all three commands under one new claim.
+    /// the same reset path run all four commands under one new claim.
     #[tokio::test]
     async fn ib_reset_claim_precedes_enumeration_and_commands() {
         let (_root, config) = ib_reset_fixture();
@@ -1314,6 +1354,7 @@ mod tests {
 
         let error = reset_ib_devices_with(
             &config,
+            true,
             || panic!("IB enumeration must not run while another owner holds the claim"),
             async |_: &str, _: &[&str]| {
                 panic!("mlxconfig must not run while another owner holds the claim")
@@ -1331,6 +1372,7 @@ mod tests {
         let mut commands = Vec::new();
         reset_ib_devices_with(
             &config,
+            true,
             || {
                 assert!(has_unresolved_firmware_claim(&config).unwrap());
                 discovered = true;
@@ -1348,12 +1390,39 @@ mod tests {
         assert_eq!(
             commands,
             [
+                "0000:01:00.0 reset".to_string(),
+                "0000:01:00.0 set KEEP_IB_LINK_UP_P1=1".to_string(),
+                "0000:01:00.0 set KEEP_IB_LINK_UP_P2=1".to_string(),
+                format!("0000:01:00.0 set {EXP_ROM_UEFI_DISABLE}"),
+            ]
+        );
+        assert!(!has_unresolved_firmware_claim(&config).unwrap());
+    }
+
+    /// Without a DPU the host may boot from a ConnectX card, so its option ROM stays enabled.
+    #[tokio::test]
+    async fn ib_reset_leaves_option_rom_without_dpu() {
+        let (_root, config) = ib_reset_fixture();
+        let mut commands = Vec::new();
+        reset_ib_devices_with(
+            &config,
+            false,
+            || Ok(vec!["0000:01:00.0".to_string()]),
+            async |slot: &str, args: &[&str]| {
+                commands.push(format!("{slot} {}", args.join(" ")));
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            commands,
+            [
                 "0000:01:00.0 reset",
                 "0000:01:00.0 set KEEP_IB_LINK_UP_P1=1",
                 "0000:01:00.0 set KEEP_IB_LINK_UP_P2=1",
             ]
         );
-        assert!(!has_unresolved_firmware_claim(&config).unwrap());
     }
 
     /// Settled optional P2 rejection may continue to another card. An uncertain
@@ -1397,8 +1466,30 @@ mod tests {
                     stdout: String::new(),
                     stderr: "parameter unavailable on single-port device".to_string(),
                 },
-                expected_command_count: 6,
+                expected_command_count: 8,
                 retains_claim: false,
+            },
+            Case {
+                scenario: "settled option ROM rejection continues and releases",
+                failed_args: &["set", EXP_ROM_UEFI_DISABLE],
+                command_error: || MlxRunnerError::CommandExecution {
+                    command: format!("mlxconfig set {EXP_ROM_UEFI_DISABLE}"),
+                    exit_code: Some(1),
+                    stdout: String::new(),
+                    stderr: "parameter unavailable on this device".to_string(),
+                },
+                expected_command_count: 8,
+                retains_claim: false,
+            },
+            Case {
+                scenario: "uncertain option ROM completion stops and retains",
+                failed_args: &["set", EXP_ROM_UEFI_DISABLE],
+                command_error: || MlxRunnerError::ProcessUnsettled {
+                    command: format!("mlxconfig set {EXP_ROM_UEFI_DISABLE}"),
+                    source: io::Error::other("wait failed"),
+                },
+                expected_command_count: 5,
+                retains_claim: true,
             },
             Case {
                 scenario: "uncertain optional P2 completion stops and retains",
@@ -1412,12 +1503,14 @@ mod tests {
             },
         ];
         let all_commands = [
-            "0000:01:00.0 reset",
-            "0000:02:00.0 reset",
-            "0000:01:00.0 set KEEP_IB_LINK_UP_P1=1",
-            "0000:01:00.0 set KEEP_IB_LINK_UP_P2=1",
-            "0000:02:00.0 set KEEP_IB_LINK_UP_P1=1",
-            "0000:02:00.0 set KEEP_IB_LINK_UP_P2=1",
+            "0000:01:00.0 reset".to_string(),
+            "0000:02:00.0 reset".to_string(),
+            "0000:01:00.0 set KEEP_IB_LINK_UP_P1=1".to_string(),
+            "0000:01:00.0 set KEEP_IB_LINK_UP_P2=1".to_string(),
+            format!("0000:01:00.0 set {EXP_ROM_UEFI_DISABLE}"),
+            "0000:02:00.0 set KEEP_IB_LINK_UP_P1=1".to_string(),
+            "0000:02:00.0 set KEEP_IB_LINK_UP_P2=1".to_string(),
+            format!("0000:02:00.0 set {EXP_ROM_UEFI_DISABLE}"),
         ];
         for case in cases {
             let (_root, config) = ib_reset_fixture();
@@ -1426,6 +1519,7 @@ mod tests {
             let mut commands = Vec::new();
             let result = reset_ib_devices_with(
                 &config,
+                true,
                 || {
                     original_claim = Some(fs::read(&marker).unwrap());
                     Ok(vec!["0000:01:00.0".to_string(), "0000:02:00.0".to_string()])
@@ -1496,7 +1590,7 @@ mod tests {
                 stdout: UNSUPPORTED_P1,
                 stderr: "",
                 expected_error: None,
-                expected_command_count: 6,
+                expected_command_count: 8,
             },
             // A tool version that reports the same rejection on stderr must also continue.
             Case {
@@ -1505,7 +1599,7 @@ mod tests {
                 stdout: "",
                 stderr: UNSUPPORTED_P1,
                 expected_error: None,
-                expected_command_count: 6,
+                expected_command_count: 8,
             },
             // Unrelated messages in one stream must not count as an unsupported P1 rejection.
             Case {
@@ -1528,18 +1622,21 @@ mod tests {
             },
         ];
         let all_commands = [
-            "first reset",
-            "second reset",
-            "first set KEEP_IB_LINK_UP_P1=1",
-            "first set KEEP_IB_LINK_UP_P2=1",
-            "second set KEEP_IB_LINK_UP_P1=1",
-            "second set KEEP_IB_LINK_UP_P2=1",
+            "first reset".to_string(),
+            "second reset".to_string(),
+            "first set KEEP_IB_LINK_UP_P1=1".to_string(),
+            "first set KEEP_IB_LINK_UP_P2=1".to_string(),
+            format!("first set {EXP_ROM_UEFI_DISABLE}"),
+            "second set KEEP_IB_LINK_UP_P1=1".to_string(),
+            "second set KEEP_IB_LINK_UP_P2=1".to_string(),
+            format!("second set {EXP_ROM_UEFI_DISABLE}"),
         ];
         for case in cases {
             let (_root, config) = ib_reset_fixture();
             let mut commands = Vec::new();
             let result = reset_ib_devices_with(
                 &config,
+                true,
                 || Ok(vec!["first".to_string(), "second".to_string()]),
                 async |slot: &str, args: &[&str]| {
                     let command = format!("{slot} {}", args.join(" "));
